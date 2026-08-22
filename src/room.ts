@@ -43,19 +43,35 @@ export class GameRoom extends DurableObject<Env> {
     if (this.loaded) return;
     this.loaded = true;
     try {
+      // 1) D1 (cells snapshot + decimated tape — survives deploys)
       const rows = await this.env.DB.prepare('SELECT id, value, t FROM cells WHERE sheet_id = ?').bind('mist').all();
       for (const row of rows.results as any[]) {
         try { this.values[row.id] = JSON.parse(row.value); } catch { /* skip */ }
         this.lamport = Math.max(this.lamport, row.t ?? 0);
       }
-      // seed the tape from D1 so the DAW has history after a cold start
+      // 2) DO storage (full-res snapshot + tape — survives evictions)
+      const snap = await this.ctx.storage.get<{ values: Record<string, CellValue>; lamport: number; tickCount: number; wallMs: number }>('snapshot');
+      if (snap && snap.lamport >= this.lamport) {
+        this.values = snap.values;
+        this.lamport = snap.lamport;
+        this.tickCount = snap.tickCount;
+        this.lastWallMs = snap.wallMs;
+      }
+      const tapeKeys = TRACKED.map(id => `tape:${id}`);
+      const stored = await this.ctx.storage.get<TapePoint[]>(tapeKeys);
+      for (const [key, pts] of stored) {
+        const id = key.slice(5);
+        this.tape.set(id, (pts ?? []).slice(-TAPE_MAX));
+      }
+      // 3) D1 history fills the tape further back than storage
       const hist = await this.env.DB.prepare(
         `SELECT cell_id, new_value, t, created_at FROM history WHERE sheet_id = ? AND t > ? ORDER BY t ASC`,
       ).bind('mist', Math.max(0, this.lamport - TAPE_MAX)).all();
       for (const row of hist.results as any[]) {
+        if ((this.tape.get(row.cell_id)?.length ?? 0) > TAPE_MAX * 0.5) continue;
         let v: CellValue; try { v = JSON.parse(row.new_value); } catch { v = row.new_value; }
         const arr = this.tape.get(row.cell_id) ?? [];
-        arr.push({ t: row.t, v });
+        if (!arr.some(p => p.t === row.t)) arr.push({ t: row.t, v });
         this.tape.set(row.cell_id, arr);
       }
       for (const [id, arr] of this.tape) this.tape.set(id, arr.slice(-TAPE_MAX));
@@ -67,6 +83,18 @@ export class GameRoom extends DurableObject<Env> {
     } catch (e) {
       console.error('GameRoom load failed', e);
     }
+  }
+
+  private async persistToStorage(): Promise<void> {
+    // Durable across DO evictions (memory is not). Cheap local SQLite writes.
+    const data: Record<string, unknown> = {
+      snapshot: { values: this.values, lamport: this.lamport, tickCount: this.tickCount, wallMs: this.lastWallMs },
+    };
+    for (const id of TRACKED) {
+      const pts = this.tape.get(id);
+      if (pts?.length) data[`tape:${id}`] = pts.slice(-TAPE_MAX);
+    }
+    try { await this.ctx.storage.put(data); } catch (e) { console.error('storage persist failed', e); }
   }
 
   private pushTape(id: string, t: number, v: CellValue): void {
@@ -164,8 +192,9 @@ export class GameRoom extends DurableObject<Env> {
 
       this.broadcast({ type: 'tick', t: this.lamport, cells: result, changed: changedIds });
 
-      // checkpoint every N ticks (async fire-and-forget is fine here: the
-      // response below does not depend on it; flush inline to stay durable)
+      // durable snapshot every 2nd tick (survives DO evictions); decimated D1
+      // tape + cells snapshot every 10th (survives deploys, feeds long history)
+      if (this.tickCount % 2 === 0) await this.persistToStorage();
       let flushed = false;
       if (this.tickCount % CHECKPOINT_EVERY_TICKS === 0) {
         await this.checkpoint(historyRows);
